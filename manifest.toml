@@ -1,0 +1,18 @@
+# M6.6: records from the two mics into home:/recordings (SD card:
+# /home/recordings) and plays the takes back. Keyboard first: R records/stops,
+# Up/Down pick, Enter or Space plays/stops, Del deletes.
+# Also the audio stream's sample app: `app cmd com.tab5os.recorder selfcheck`.
+id          = "com.tab5os.recorder"
+name        = "Recorder"
+version     = "1.0.0"
+entry       = "main.lua"
+memory_mb   = 4
+permissions = ["microphone", "storage:recordings"]
+
+[[commands]]
+id    = "record"
+title = "Recorder: record / stop"
+
+[[commands]]
+id    = "selfcheck"
+title = "Recorder: audio self-check"
