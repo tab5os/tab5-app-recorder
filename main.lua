@@ -1,4 +1,6 @@
--- Recorder: record from the mics, a live level meter, play takes back.
+-- Recorder: record from the mics and play takes back. The right pane draws a
+-- segmented level meter (falls back smoothly, holds the peak), the level of
+-- the last 8 s scrolling by, a pulsing record light and the time.
 -- on_command("selfcheck") runs the audio stream's M6 self-check.
 local ui    = require "tb.ui"
 local audio = require "tb.audio"
@@ -6,20 +8,24 @@ local media = require "tb.media"
 local fs    = require "tb.fs"
 local timer = require "tb.timer"
 
+local floor, min, max, sin = math.floor, math.min, math.max, math.sin
+
 local ID  = "com.tab5os.recorder"
 local DIR = "home:/recordings"
-local s = ui.state{ files = {}, meter = "", state = "Ready", status = "" }
+local s = ui.state{ files = {}, status = "" }
 local files = {}
-local rec, player, rec_t0, peak_hold = nil, nil, 0, -100
-
-local function meter(rms, peak)
-  -- -60 .. 0 dBFS in 40 cells; the peak is a bar mark.
-  local function cell(db) return math.max(0, math.min(40, math.floor((db + 60) * 40 / 60 + 0.5))) end
-  local n, p = cell(rms), cell(peak)
-  local t = {}
-  for i = 1, 40 do t[i] = i <= n and "#" or (i == p and "|" or ".") end
-  return table.concat(t) .. string.format("  %5.1f dB", rms)
-end
+local rec, player, rec_t0 = nil, nil, 0
+local view
+local LEVEL_MS = 50
+local HIST = 160                             -- 8 s of levels
+local levels = {}                            -- rms dB, oldest first
+local rms_in, peak_in = -100, -100           -- the latest reading
+local shown, hold, hold_t = -60, -60, 0      -- what the meter shows; peak hold
+local pulse = 0
+local last_saved
+local stopping = false                       -- R pressed, the file is being finished
+local rec_file                               -- the take being recorded (listed as "Recording…")
+local last_toggle = -10000
 
 local function scan()
   local list = fs.list(DIR)
@@ -30,17 +36,132 @@ local function scan()
   files = {}
   local items = {}
   for _, e in ipairs(list) do
-    if not e.dir and e.name:lower():match("%.wav$") and not e.name:match("^selfcheck") then
+    if not e.dir and e.name:lower():match("%.wav$") and not e.name:match("^selfcheck")
+       and not (rec and e.name == rec_file) then
       files[#files + 1] = e.name
     end
   end
   table.sort(files, function(a, b) return a > b end)       -- newest first
+  local today = os.date("%Y%m%d")
+  local MON = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
   for i, f in ipairs(files) do
     local st = fs.stat(DIR .. "/" .. f)
     local secs = st and math.max(0, (st.size - 44) / 96000) or 0
-    items[i] = string.format("%s\t%d:%02d", f:gsub("%.wav$", ""):sub(1, 40), secs // 60, math.floor(secs % 60))
+    -- rec-YYYYMMDD-HHMMSS.wav: say when, so takes differ in a narrow pane too
+    local y, mo, d, hh, mi, ss = f:match("^rec%-(%d%d%d%d)(%d%d)(%d%d)%-(%d%d)(%d%d)(%d%d)%.wav$")
+    local label
+    if y then
+      label = (y .. mo .. d == today) and string.format("%s:%s:%s", hh, mi, ss)
+              or string.format("%d %s %s:%s", tonumber(d), MON[tonumber(mo)] or mo, hh, mi)
+    else
+      label = f:gsub("%.wav$", ""):sub(1, 40)
+    end
+    items[i] = string.format("%s\t%d:%02d", label, secs // 60, floor(secs % 60))
   end
+  if rec then table.insert(items, 1, "• Recording…\t") end
   s.files = items
+end
+
+-- ---- drawing -----------------------------------------------------------------------------
+
+local function mmss(ms)
+  ms = floor(ms / 1000)
+  return string.format("%d:%02d", ms // 60, ms % 60)
+end
+
+local function seg_col(db)
+  if db >= -3 then return "err" elseif db >= -12 then return "warn" end
+  return "ok"
+end
+
+local function draw(c, w, h)
+  c:clear("bg")
+  local x0, x1 = 8, w - 8
+  local tfont = w >= 560 and "big" or "title"         -- the time: 64 px digits only when there's room
+  -- header: light, state, time
+  local y = 14
+  if rec and stopping then
+    c:fill_circle(x0 + 22, y + 34, 14, "err")
+    c:text(x0 + 56, y + 34, "Saving…", "text", "title", "lm")
+  elseif rec then
+    local a = 0.55 + 0.45 * (0.5 + 0.5 * sin(pulse * 2 * math.pi))
+    c:alpha(a * 0.3):fill_circle(x0 + 22, y + 34, 22, "err")
+    c:alpha(a):fill_circle(x0 + 22, y + 34, 14, "err")
+    c:alpha(1):text(x0 + 56, y + 34, "Recording", "text", "title", "lm")
+    c:text(x1, y + 34, mmss(timer.now() - rec_t0), "text", tfont, "rm")
+  elseif player then
+    c:tri(x0 + 10, y + 16, x0 + 10, y + 52, x0 + 40, y + 34, "accent")
+    c:text(x0 + 56, y + 34, "Playing", "text", "title", "lm")
+    local pos, dur = player:position(), player:duration() or 0
+    c:text(x1, y + 34, mmss(pos), "text", tfont, "rm")
+    local by = y + 80
+    c:fill_rect(x0, by, x1 - x0, 8, "surface2", 4)
+    if dur > 0 then c:fill_rect(x0, by, max(8, (x1 - x0) * min(1, pos / dur)), 8, "accent", 4) end
+  else
+    c:fill_circle(x0 + 22, y + 34, 14, "surface2")
+    c:text(x0 + 56, y + 34, "Ready", "text", "title", "lm")
+    if w >= 560 then
+      c:text(x1, y + 34, last_saved and ("Saved " .. last_saved) or "R records", "dim", "small", "rm")
+    else
+      c:text(x0 + 56, y + 62, last_saved and "Saved" or "R records", "dim", "small", "lt")
+    end
+  end
+  -- level meter: 40 segments over -60..0 dBFS
+  local my = y + 128
+  local n = 40
+  local gap = 3
+  local sw = (x1 - x0 - gap * (n - 1)) / n
+  local lit = floor((shown + 60) / 60 * n + 0.5)
+  local hseg = floor((hold + 60) / 60 * n + 0.5)
+  for i = 1, n do
+    local db = -60 + 60 * i / n
+    local on = rec and i <= lit
+    local col = seg_col(db)
+    c:alpha(on and 1 or 0.14):fill_rect(x0 + (i - 1) * (sw + gap), my, sw, 30, col, 2)
+  end
+  c:alpha(1)
+  if rec and hseg >= 1 then
+    c:fill_rect(x0 + (hseg - 1) * (sw + gap), my - 4, sw, 38, "text", 2)
+  end
+  for _, db in ipairs({ -60, -48, -36, -24, -12, 0 }) do
+    local x = x0 + (x1 - x0) * (db + 60) / 60
+    c:text(x, my + 40, tostring(db), "dim", "small", db == -60 and "lt" or db == 0 and "rt" or "ct")
+  end
+  if rec then
+    c:text(x1, my - 10, string.format("%.0f dB", max(-99, rms_in)), "dim", "small", "rb")
+  end
+  -- history: the last 8 s, newest at the right, mirrored about a centre line
+  local hy, hh = my + 84, h - (my + 84) - 8
+  if hh > 60 then
+    c:fill_rect(x0, hy, x1 - x0, hh, "surface", 10)
+    local mid = hy + hh / 2
+    c:line(x0 + 10, mid, x1 - 10, mid, "border", 1)
+    local cw = (x1 - x0 - 20) / HIST
+    local start = HIST - #levels
+    for i, db in ipairs(levels) do
+      local v = max(0, (db + 60) / 60)
+      local bh = max(1, v * (hh / 2 - 10))
+      local x = x0 + 10 + (start + i - 1) * cw
+      c:fill_rect(x, mid - bh, max(1, cw - 1), 2 * bh, seg_col(db), 1)
+    end
+    if #levels == 0 then
+      c:text((x0 + x1) / 2, mid - 22, w >= 560 and "The level of the last 8 s shows here while recording"
+             or "Level, last 8 s", "dim", "small", "cm")
+    end
+  end
+end
+
+-- Meter ballistics and the light run on frames while recording or playing.
+local function animate()
+  if view:animating() then return end
+  view:animate(function(c, dt, now)
+    pulse = (pulse + dt / 1.4) % 1
+    local target = rec and rms_in or -60
+    if target > shown then shown = target else shown = max(target, shown - 24 * dt) end   -- 24 dB/s fall
+    if rec and peak_in > hold then hold, hold_t = peak_in, now
+    elseif (now - hold_t) & 0xFFFF > 1200 then hold = max(-60, hold - 30 * dt) end
+    if not rec and not player and shown <= -59.9 then return false end
+  end)
 end
 
 local list_w
@@ -51,47 +172,59 @@ local function stop_play()
 end
 
 local function toggle_rec()
+  -- A second press within 0.4 s is a bounce or a double tap, not a new take.
+  local now = timer.now()
+  if now - last_toggle < 400 then return end
+  last_toggle = now
   if rec then
-    rec:stop()
+    if not stopping then
+      stopping = true
+      rec:stop()
+      view:redraw()
+    end
     return
   end
   stop_play()
   local name = "rec-" .. os.date("%Y%m%d-%H%M%S") .. ".wav"
+  levels = {}
   local r, err = audio.record{
-    path = DIR .. "/" .. name, rate = 48000, channels = 1,
+    path = DIR .. "/" .. name, rate = 48000, channels = 1, level_ms = LEVEL_MS,
     on_level = function(rms, peak)
-      s.meter = meter(rms, peak)
-      s.state = string.format("Recording  %d s", (timer.now() - rec_t0) // 1000)
+      rms_in, peak_in = rms, peak
+      levels[#levels + 1] = rms
+      if #levels > HIST then table.remove(levels, 1) end
     end,
     on_event = function(what)
-      rec = nil
-      s.state = "Saved " .. name
-      s.meter = ""
+      rec, stopping = nil, false
+      last_saved = name:gsub("%.wav$", "")
       scan()
+      view:redraw()
     end,
   }
   if not r then
     s.status = err == "busy" and "The microphone is in use by another app" or ("Can't record: " .. err)
     return
   end
-  rec, rec_t0 = r, timer.now()
-  s.state, s.status = "Recording", ""
+  rec, rec_t0, rec_file = r, timer.now(), name
+  s.status = ""
+  scan()                                     -- the new take shows at the top
+  animate()
 end
 
 local function toggle_play(i)
   i = i or (list_w and list_w:selected())
   if player then
     stop_play()
-    s.state = "Ready"
+    view:redraw()
     return
   end
   if rec or not i or not files[i] then return end
   local p, err = audio.play(DIR .. "/" .. files[i], { category = "media", on_event = function(what)
-    if what == "ended" or what == "stopped" or what == "error" then player = nil; s.state = "Ready" end
+    if what == "ended" or what == "stopped" or what == "error" then player = nil; view:redraw() end
   end })
   if not p then s.status = "Can't play: " .. err return end
   player = p
-  s.state = "Playing " .. files[i]
+  animate()
 end
 
 local function delete()
@@ -240,11 +373,10 @@ end
 
 local win = ui.window{
   title = "Recorder",
-  ui.split{ ratio = 0.45,
+  ui.split{ ratio = 0.4,
     ui.list{ items = s.bind.files, id = "list", focus = true, on_activate = function(w, i) toggle_play(i) end },
-    ui.column{
-      ui.text{ s.bind.state, style = "title", wrap = true },
-      ui.text{ s.bind.meter, style = "mono" },
+    ui.column{ grow = 1,
+      ui.canvas{ id = "view", grow = 1, on_draw = draw },
       ui.row{
         ui.button{ "Record", key = "r", on_press = toggle_rec },
         ui.button{ "Play/Stop", key = "Space", hint = "Space", on_press = function() toggle_play() end },
@@ -255,6 +387,7 @@ local win = ui.window{
   },
 }
 list_w = win:find("list")
+view = win:find("view")
 
 function on_command(id)
   if id == "record" then toggle_rec()
