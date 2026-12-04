@@ -1,12 +1,9 @@
-# M6.6: records from the two mics into home:/recordings (SD card:
-# /home/recordings) and plays the takes back. Keyboard first: R records/stops,
-# Up/Down pick, Enter or Space plays/stops, Del deletes, O opens a take in
-# Music, F shows it in Files.
-# Also the audio stream's sample app: `app cmd com.tab5os.recorder selfcheck`.
+# Recorder (API level 5): records from the mics into home:/recordings with
+# native ui.meter, ui.waveform, and real-time tb.buf + tb.dsp FFT spectrum.
 id          = "com.tab5os.recorder"
 name        = "Recorder"
-version     = "1.1.0"
-api         = 2                       # uses API level 2 (on_resize, file handlers, list empty text)
+version     = "2.0.0"
+api         = 5
 entry       = "main.lua"
 memory_mb   = 4
 permissions = ["microphone", "storage:recordings"]
